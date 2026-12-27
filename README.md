@@ -3,7 +3,7 @@
 > **Maintained as a live running log** during high-throughput stress testing (~4,000+ pages across `gemini`, `codex`, and `claude` on Windows 11, Python 3.12, `colleague-queue-runner-v2.1`).
 > Written to be directly actionable by a developer or coding agent.
 >
-> **Last updated:** 2026-12-27 11:10 EST
+> **Last updated:** 2026-12-27 12:34 EST
 > **Included in this repo:** Our locally patched [`run_queue.py`](./run_queue.py) (contains all client-side fixes below; no tokens or private URLs).
 
 ---
@@ -153,6 +153,7 @@
 | :--- | :--- | :--- | :--- |
 | `L160` | Gemini (`gemini-helium-low`) | Recitation / copyright filter | 6 of 13 pages (`doddington1756`) blocked by safety filter; re-claim loop |
 | `L181` | Gemini | Recitation / copyright filter | `L181/p062` (and possibly others) blocked by copyright safety filter |
+| `N60` | Gemini | Recitation / copyright filter | `N60/tsdavo-0425cda8-0aef-4c01-a241-1c66e73a2153` blocked by copyright safety filter |
 | `N236` | All families (obs. Gemini) | `MAX_ZIP_EXTRACT_BYTES` | 40p Japanese print exceeds 128 MB unpacked cap (fixed locally at 512 MB) |
 | `N140` | All families (obs. Gemini) | `stratum_part` `JSONDecodeError` | 10p Old Georgian handwriting; empty/non-JSON response on download |
 | `N120` | All families (obs. Gemini) | `stratum_part` `JSONDecodeError` | 23p Hausa handwriting; empty/non-JSON response on download |

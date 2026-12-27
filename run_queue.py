@@ -1408,6 +1408,13 @@ def main(argv: list[str] | None = None) -> int:
                             flush_uploads()
 
                     flush_uploads()
+                    if safety_filter_hits > 0 and not stratum_completed:
+                        print(
+                            f"  Stratum {stratum} ended incomplete with {safety_filter_hits} safety-filter block(s); "
+                            "skipping release so lease cools down naturally.",
+                            flush=True,
+                        )
+                        quarantine_lease = True
                 except StaleLeaseError as exc:
                     print(f"  Lease expired for {stratum}: {exc}", flush=True)
                 finally:
