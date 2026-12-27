@@ -3,7 +3,8 @@
 > **Maintained as a live running log** during high-throughput stress testing (~4,000+ pages across `gemini`, `codex`, and `claude` on Windows 11, Python 3.12, `colleague-queue-runner-v2.1`).
 > Written to be directly actionable by a developer or coding agent.
 >
-> **Last updated:** 2026-12-27 09:22 EST
+> **Last updated:** 2026-12-27 09:47 EST
+> **Included in this repo:** Our locally patched [`run_queue.py`](./run_queue.py) (contains all client-side fixes below; no tokens or private URLs).
 
 ---
 
@@ -16,7 +17,7 @@
 | 3 | **Medium** | `run_queue.py` (`agy`) | `agy conversations delete` does not exist in `1.6.4` (disk leak) | Patched locally |
 | 4 | **Medium** | `run_queue.py` (`agy`) | `agy` invoked without CLI sandbox flags (`--sandbox --disable-slash-commands`) | Patched locally |
 | 5 | **High** | `run_queue.py` (zip) | `MAX_ZIP_EXTRACT_BYTES = 128 MB` rejects valid high-res 40p strata (`N236`) | Patched locally (`512 MB`) |
-| 6 | **High** | Apps Script (`stratum_part`) | `N140`, `N120`, `N131` deterministically return empty/non-JSON body (`JSONDecodeError`) | Server-side fix needed |
+| 6 | **High** | Apps Script (`stratum_part`) | `N140`, `N120`, `N131`, `N124` deterministically return empty/non-JSON body (`JSONDecodeError`) | Server-side fix needed |
 | 7 | **High** | Client + Server | Recitation/copyright filter (`L160`) causes infinite re-claim poison-pill loop | Server-side fix needed |
 | 8 | **High** | Client + Server | Apps Script `LockService` contention (`Queue busy; retry shortly.`) crashes runners | Client backoff patched; backend scaling recommended |
 | 9 | **Low** | `agent_guide` / Docs | Windows PowerShell snippet skips `--preflight-only`; unpinned remote re-curl | Suggestion |
@@ -103,11 +104,9 @@
 
 ### Bug 6: `action=stratum_part` Returns Empty / Non-JSON Body on Specific Strata (`N140`, `N120`, `N131`)
 - **Where:** Apps Script `doGet` (`action=stratum_part`) + `run_queue.py` (`QueueClient.get_json()`).
-- **Observed Error:** Claiming `N140` (Old Georgian, 10p), `N120` (Hausa, 23p), or `N131` (Nepali, 13p) deterministically fails during `download_and_unpack_stratum()` (affects all families):
+- **Observed Error:** Claiming `N140` (Old Georgian, 10p), `N120` (Hausa, 23p), `N131` (Nepali, 13p), or `N124` (Fulfulde, 11p) deterministically fails during `download_and_unpack_stratum()` (affects all families). Logging the raw HTTP body confirmed Google Apps Script returns an **HTTP 200 ~5.6 KB HTML error page** instead of JSON:
   ```text
-  File "run_queue.py", line 700, in get_json
-    return json.loads(resp.read().decode("utf-8"))
-  json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+  RuntimeError: Non-JSON GET response (HTTP 200, 5646 chars): '<!DOCTYPE html><html><head><script nonce="...">window[\'ppConfig\'] = {productName: ...'
   ```
 - **Likely Root Cause:** Either the Drive zip part for these strata exceeds Apps Script's response/memory ceiling (~50 MB after base64 encoding), or Apps Script throws an uncaught error / returns an empty or HTML error response for those specific `file_id`s. Because the lease is released in `finally`, multiple runners repeatedly claim these 3 strata and crash in tight loops (amplifying Apps Script lock contention).
 - **Proposed Fixes:**
@@ -157,3 +156,4 @@
 | `N140` | All families (obs. Gemini) | `stratum_part` `JSONDecodeError` | 10p Old Georgian handwriting; empty/non-JSON response on download |
 | `N120` | All families (obs. Gemini) | `stratum_part` `JSONDecodeError` | 23p Hausa handwriting; empty/non-JSON response on download |
 | `N131` | All families (obs. Gemini) | `stratum_part` `JSONDecodeError` | 13p Nepali handwriting; empty/non-JSON response on download |
+| `N124` | All families (obs. Gemini) | `stratum_part` `JSONDecodeError` | 11p Fulfulde handwriting; empty/non-JSON response on download |
