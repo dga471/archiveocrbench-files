@@ -1421,6 +1421,10 @@ def main(argv: list[str] | None = None) -> int:
                             })
                         except Exception:
                             pass
+                    elif quarantine_lease:
+                        # Rotate runner_id so server does not re-issue our own parked broken lease.
+                        local_state["runner_id"] = f"r-{uuid.uuid4().hex[:12]}"
+                        atomic_write_json(state_path, local_state)
 
                 if consecutive_infra_errors >= MAX_CONSECUTIVE_INFRA_ERRORS:
                     break
