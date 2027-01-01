@@ -43,7 +43,7 @@ import zipfile
 import zlib
 from typing import Any
 
-RUNNER_VERSION = "colleague-queue-runner-v2.1"
+RUNNER_VERSION = "colleague-queue-runner-v2.2"
 VALID_FAMILIES = ("claude", "codex", "gemini")
 
 # Conservative estimated page ceilings at 100% of a weekly subscription window, by plan tier.
@@ -69,7 +69,7 @@ DEFAULT_WEEKLY_100PCT_PAGES: dict[str, int] = {
 }
 
 DEFAULT_CLAUDE_5H_WINDOW_PAGES = 55
-UPLOAD_BATCH_SIZE = 5
+UPLOAD_BATCH_SIZE = 15
 PAGE_TIMEOUT_S = 300
 MAX_ZIP_EXTRACT_BYTES = 512 * 1024 * 1024
 MAX_CONSECUTIVE_INFRA_ERRORS = 3
@@ -79,6 +79,12 @@ LIMIT_RE = re.compile(
     r"weekly limit|5[\s-]*hour limit|session limit|usage limit|hit your limit|"
     r"rate[\s_-]*limit|too many requests|resource_exhausted|out of credits|"
     r"insufficient[\s_-]*quota|quota exhausted|limit reached|\b429\b",
+    re.I,
+)
+# Only matched against CLI error envelopes / stderr / non-zero exits — NEVER OCR text.
+SAFETY_FILTER_RE = re.compile(
+    r"content safety filters|copyrighted (?:works|material)|\bRECITATION\b|"
+    r"content_filter|prohibited_content|safety_filter|blocked by .*safety",
     re.I,
 )
 WEEKLY_LIMIT_RE = re.compile(r"weekly limit|weekly quota|weekly usage", re.I)
@@ -105,6 +111,44 @@ class LockError(RuntimeError):
 
 class StaleLeaseError(RuntimeError):
     """Raised when the server reports our lease expired or was reassigned."""
+
+
+class FatalPartError(RuntimeError):
+    """Raised when a stratum part cannot be downloaded due to a server-side error."""
+
+
+class ModelEntitlementError(RuntimeError):
+    """Raised when the CLI reports a requested model is unavailable on the user's plan."""
+
+
+MODEL_ENTITLEMENT_RE = re.compile(
+    r"model_not_found|"
+    r"(?:unknown|invalid|unsupported|unavailable)\s+model|"
+    r"model\b[^\n]{0,80}\b(?:not\s+(?:found|available|supported|allowed|enabled|accessible)|is\s+not\s+available|does\s+not\s+exist)|"
+    r"does\s+not\s+have\s+access\s+to\b[^\n]{0,80}\bmodel|"
+    r"not\s+available\s+(?:on|for)\s+your\s+(?:plan|account|subscription|tier)|"
+    r"requires\s+(?:a\s+)?(?:max|pro|ultra)\s+(?:plan|subscription)",
+    re.I,
+)
+
+
+def classify_model_entitlement_error(
+    *,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    envelope_error: str | None = None,
+) -> ModelEntitlementError | None:
+    """Detect plan/model-unavailability errors strictly from structured error envelopes or stderr.
+
+    Never scans raw stdout so OCR transcription text can never trigger an entitlement fallback.
+    """
+    if returncode == 0 and not envelope_error:
+        return None
+    blob = "\n".join(x for x in (envelope_error or "", stderr or "") if x).strip()
+    if blob and MODEL_ENTITLEMENT_RE.search(blob):
+        return ModelEntitlementError(blob[:400])
+    return None
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -309,6 +353,27 @@ def classify_cli_error(
         is_weekly = bool(WEEKLY_LIMIT_RE.search(diag))
         reset_at = parse_reset_timestamp(diag)
         return LimitHitError(diag[-500:].strip(), is_weekly=is_weekly, reset_at_iso=reset_at)
+    return None
+
+
+def classify_safety_filter_error(
+    *,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    envelope_error: str | None = None,
+) -> str | None:
+    """Detect provider content/recitation safety filter blocks strictly from CLI errors.
+
+    Never inspects successful OCR transcription text.
+    """
+    if returncode == 0 and not envelope_error:
+        return None
+    diag = "\n".join(part for part in (envelope_error or "", stderr or "") if part)
+    if not diag and returncode != 0:
+        diag = (stdout or "")[-600:]
+    if SAFETY_FILTER_RE.search(diag):
+        return diag[-500:].strip()
     return None
 
 
@@ -521,7 +586,35 @@ def run_single_page(
             )
             if limit_err is not None:
                 raise limit_err
+            filter_msg = classify_safety_filter_error(
+                returncode=proc.returncode,
+                stdout=stdout_txt,
+                stderr=stderr_txt,
+                envelope_error=envelope_err,
+            )
+            if filter_msg is not None:
+                returned_models = list((out_json.get("modelUsage") or {}).keys()) if isinstance(out_json, dict) else []
+                primary_model = next((m for m in returned_models if model.lower() in m.lower()), None) or (
+                    returned_models[0] if returned_models else "unknown"
+                )
+                return {
+                    "raw_text": f"[CONTENT_SAFETY_FILTER] {filter_msg}",
+                    "model_returned": primary_model,
+                    "returned_models": returned_models,
+                    "usage": (out_json.get("usage") or {}) if isinstance(out_json, dict) else {},
+                    "attachment_method": "claude-read-tool",
+                    "wall_s": wall_s,
+                    "status": "refusal",
+                }
             if proc.returncode != 0 or envelope_err or not out_json:
+                ent_err = classify_model_entitlement_error(
+                    returncode=proc.returncode,
+                    stdout=stdout_txt,
+                    stderr=stderr_txt,
+                    envelope_error=envelope_err,
+                )
+                if ent_err is not None:
+                    raise ent_err
                 raise RuntimeError(f"claude failed (exit {proc.returncode}): {envelope_err or stderr_txt[-400:]}")
             returned_models = list((out_json.get("modelUsage") or {}).keys())
             primary_model = next((m for m in returned_models if model.lower() in m.lower()), None) or (
@@ -580,7 +673,31 @@ def run_single_page(
             )
             if limit_err is not None:
                 raise limit_err
+            filter_msg = classify_safety_filter_error(
+                returncode=proc.returncode,
+                stdout=stdout_txt,
+                stderr=stderr_txt,
+                envelope_error=envelope_err,
+            )
+            if filter_msg is not None:
+                return {
+                    "raw_text": f"[CONTENT_SAFETY_FILTER] {filter_msg}",
+                    "model_returned": observed_model,
+                    "returned_models": [observed_model] if observed_model != "unknown" else [],
+                    "usage": usage,
+                    "attachment_method": "codex-exec-image-flag",
+                    "wall_s": wall_s,
+                    "status": "refusal",
+                }
             if proc.returncode != 0 or envelope_err or not turn_completed or not answer_path.is_file():
+                ent_err = classify_model_entitlement_error(
+                    returncode=proc.returncode,
+                    stdout=stdout_txt,
+                    stderr=stderr_txt,
+                    envelope_error=envelope_err,
+                )
+                if ent_err is not None:
+                    raise ent_err
                 raise RuntimeError(
                     f"codex failed (exit {proc.returncode}, completed={turn_completed}): "
                     f"{envelope_err or stderr_txt[-400:]}"
@@ -633,7 +750,32 @@ def run_single_page(
                 )
                 if limit_err is not None:
                     raise limit_err
+                filter_msg = classify_safety_filter_error(
+                    returncode=proc.returncode,
+                    stdout=stdout_txt,
+                    stderr=stderr_txt,
+                    envelope_error=envelope_err,
+                )
+                if filter_msg is not None:
+                    model_returned = str(out_json.get("model") or "unknown") if isinstance(out_json, dict) else "unknown"
+                    return {
+                        "raw_text": f"[CONTENT_SAFETY_FILTER] {filter_msg}",
+                        "model_returned": model_returned,
+                        "returned_models": [model_returned] if model_returned != "unknown" else [],
+                        "usage": (out_json.get("usage") or out_json.get("stats") or {}) if isinstance(out_json, dict) else {},
+                        "attachment_method": "agy-read-file",
+                        "wall_s": wall_s,
+                        "status": "refusal",
+                    }
                 if proc.returncode != 0 or envelope_err:
+                    ent_err = classify_model_entitlement_error(
+                        returncode=proc.returncode,
+                        stdout=stdout_txt,
+                        stderr=stderr_txt,
+                        envelope_error=envelope_err,
+                    )
+                    if ent_err is not None:
+                        raise ent_err
                     raise RuntimeError(f"agy failed (exit {proc.returncode}): {envelope_err or stderr_txt[-400:]}")
                 raw_text = str(out_json.get("response") or out_json.get("result") or out_json.get("text") or "")
                 model_returned = str(out_json.get("model") or "unknown")
@@ -670,6 +812,15 @@ class QueueClient:
         except Exception:
             return ssl.create_default_context()
 
+    def _decode_json_response(self, raw_bytes: bytes, *, method: str, http_status: Any = "?") -> dict[str, Any]:
+        raw_txt = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            return json.loads(raw_txt)
+        except json.JSONDecodeError:
+            raise RuntimeError(
+                f"Non-JSON {method} response (HTTP {http_status}, {len(raw_txt)} chars): {raw_txt[:300]!r}"
+            ) from None
+
     def _curl_request(self, url: str, *, data: bytes | None = None, timeout_s: int = 120) -> dict[str, Any]:
         curl = shutil.which("curl") or shutil.which("curl.exe")
         if not curl:
@@ -686,7 +837,7 @@ class QueueClient:
                 f"curl failed (exit {proc.returncode}): "
                 f"{proc.stderr.decode('utf-8', 'replace')[:300]} {proc.stdout.decode('utf-8', 'replace')[:200]}"
             )
-        return json.loads(proc.stdout.decode("utf-8"))
+        return self._decode_json_response(proc.stdout, method="POST" if data is not None else "GET", http_status="curl")
 
     def get_json(self, params: dict[str, str], timeout_s: int = 120) -> dict[str, Any]:
         q = dict(params)
@@ -697,13 +848,7 @@ class QueueClient:
         req = urllib.request.Request(url, headers={"User-Agent": RUNNER_VERSION})
         try:
             with urllib.request.urlopen(req, timeout=timeout_s, context=self._ssl_context()) as resp:
-                raw_txt = resp.read().decode("utf-8", errors="replace")
-                try:
-                    return json.loads(raw_txt)
-                except json.JSONDecodeError:
-                    raise RuntimeError(
-                        f"Non-JSON GET response (HTTP {getattr(resp, 'status', '?')}, {len(raw_txt)} chars): {raw_txt[:300]!r}"
-                    ) from None
+                return self._decode_json_response(resp.read(), method="GET", http_status=getattr(resp, "status", "?"))
         except urllib.error.URLError as exc:
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 self._use_curl = True
@@ -724,18 +869,60 @@ class QueueClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_s, context=self._ssl_context()) as resp:
-                raw_txt = resp.read().decode("utf-8", errors="replace")
-                try:
-                    return json.loads(raw_txt)
-                except json.JSONDecodeError:
-                    raise RuntimeError(
-                        f"Non-JSON GET response (HTTP {getattr(resp, 'status', '?')}, {len(raw_txt)} chars): {raw_txt[:300]!r}"
-                    ) from None
+                return self._decode_json_response(resp.read(), method="POST", http_status=getattr(resp, "status", "?"))
         except urllib.error.URLError as exc:
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 self._use_curl = True
                 return self._curl_request(self.base_url, data=data, timeout_s=timeout_s)
             raise
+
+
+def _is_retryable_post_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (429, 500, 502, 503, 504)
+    if isinstance(exc, TimeoutError):
+        return True
+    msg = str(exc)
+    return "Non-JSON POST response" in msg
+
+
+def post_json_with_retry(
+    client: QueueClient,
+    payload: dict[str, Any],
+    *,
+    action_label: str,
+    stop_flag: Callable[[], bool] = lambda: False,
+    max_attempts: int = 8,
+) -> dict[str, Any]:
+    """POST to the queue with jittered backoff on LockService busy and transient HTTP errors."""
+    last_resp: dict[str, Any] = {}
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            resp = client.post_json(payload)
+            last_resp = resp
+            last_exc = None
+            if (
+                resp.get("ok")
+                or resp.get("stale_lease")
+                or not (resp.get("retryable") or "busy" in str(resp.get("error") or "").lower())
+            ):
+                return resp
+            reason = str(resp.get("error") or "retryable response")
+        except Exception as exc:
+            if not _is_retryable_post_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            last_exc = exc
+            reason = str(exc)[:180]
+        if attempt + 1 >= max_attempts:
+            break
+        wait_s = min(30.0, 2.0 * (attempt + 1) + random.uniform(0.5, 2.5))
+        print(f"  Queue busy/transient on {action_label} ({reason}); retrying in {wait_s:.1f}s...", flush=True)
+        if not interruptible_sleep(wait_s, stop_flag):
+            break
+    if last_exc is not None:
+        raise last_exc
+    return last_resp
 
 
 class WorkdirLock:
@@ -940,18 +1127,44 @@ def download_and_unpack_stratum(
         exp_sha = str(part.get("sha256") or "").strip()
         if not exp_sha:
             raise RuntimeError(f"Refusing to download part {part.get('name')} without expected SHA-256.")
-        resp = client.get_json(
-            {
-                "action": "stratum_part",
-                "file_id": part["file_id"],
-                "task_key": claim["task_key"],
-                "lease_token": claim["lease_token"],
-            },
-            timeout_s=180,
-        )
-        if resp.get("stale_lease"):
-            raise StaleLeaseError(resp.get("error") or "Lease expired before download")
-        if not resp.get("ok"):
+        resp: dict[str, Any] = {}
+        part_delays = (2.0, 5.0)
+        for attempt in range(3):
+            try:
+                resp = client.get_json(
+                    {
+                        "action": "stratum_part",
+                        "file_id": part["file_id"],
+                        "task_key": claim["task_key"],
+                        "lease_token": claim["lease_token"],
+                    },
+                    timeout_s=180,
+                )
+            except Exception as exc:
+                is_transient = (
+                    isinstance(exc, TimeoutError)
+                    or (isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 500, 502, 503, 504))
+                    or "Non-JSON GET response" in str(exc)
+                )
+                if is_transient and attempt < 2:
+                    wait_s = part_delays[attempt] + random.uniform(0.2, 1.0)
+                    print(f"  Transient error downloading {part.get('name')} ({exc}); retrying in {wait_s:.1f}s...", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                if "Non-JSON GET response" in str(exc):
+                    raise FatalPartError(f"Persistent non-JSON response downloading {part.get('name')}: {exc}") from exc
+                raise
+            if resp.get("stale_lease"):
+                raise StaleLeaseError(resp.get("error") or "Lease expired before download")
+            if resp.get("fatal_part"):
+                raise FatalPartError(f"Server fatal error for part {part.get('name')}: {resp.get('error')}")
+            if resp.get("ok"):
+                break
+            if resp.get("retryable") and attempt < 2:
+                wait_s = part_delays[attempt] + random.uniform(0.2, 1.0)
+                print(f"  Retryable error downloading {part.get('name')} ({resp.get('error')}); retrying in {wait_s:.1f}s...", flush=True)
+                time.sleep(wait_s)
+                continue
             raise RuntimeError(f"Failed downloading part {part['file_id']}: {resp.get('error')}")
         raw = base64.b64decode(resp["base64"])
         actual_sha = sha256_bytes(raw)
@@ -1030,7 +1243,7 @@ def replay_pending_batches(client: QueueClient, pending_dir: Path) -> None:
     for bf in sorted(pending_dir.glob("*.json")):
         try:
             payload = json.loads(bf.read_text(encoding="utf-8"))
-            resp = client.post_json(payload)
+            resp = post_json_with_retry(client, payload, action_label="replay_batch", max_attempts=6)
             if resp.get("ok") or resp.get("stale_lease"):
                 bf.unlink()
                 if resp.get("ok"):
@@ -1049,12 +1262,13 @@ def interactive_setup(args: argparse.Namespace) -> tuple[list[tuple[str, str, in
 
     include_rescore = not args.no_legacy_rescore
     allow_tier2 = not args.no_tier2
+    allow_tier3 = not args.no_tier3
 
     if args.family_config:
         configs = parse_family_config(args.family_config)
         if not configs:
             raise SystemExit("--family-config did not contain any valid subscription entries.")
-        return configs, include_rescore, allow_tier2
+        return configs, include_rescore, allow_tier2, allow_tier3
 
     if args.families:
         raw_fams = [f.strip().lower() for f in args.families.split(",") if f.strip()]
@@ -1091,7 +1305,7 @@ def interactive_setup(args: argparse.Namespace) -> tuple[list[tuple[str, str, in
             raise SystemExit("--weekly-pct must be between 5 and 100.")
         configs.append((f, tier, pct))
 
-    return configs, include_rescore, allow_tier2
+    return configs, include_rescore, allow_tier2, allow_tier3
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1111,12 +1325,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-legacy-rescore", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-tier2", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--allow-tier2", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--no-tier3", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--allow-tier3", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--workdir", type=Path, default=Path.cwd() / "archiveocr-work", help="Local state & scratch directory")
     ap.add_argument("--preflight-only", action="store_true", help="Verify auth, CLIs, and 1-image smoke check, then exit")
     ap.add_argument("--skip-smoke", action="store_true", help="Skip the 1-image synthetic smoke check during preflight")
     args = ap.parse_args(argv)
 
-    family_configs, include_rescore, allow_tier2 = interactive_setup(args)
+    family_configs, include_rescore, allow_tier2, allow_tier3 = interactive_setup(args)
     families = [fam for fam, _tier, _pct in family_configs]
     client = QueueClient(args.url, args.token)
     cli_info = check_preflight(families, client, run_smoke=not args.skip_smoke)
@@ -1172,6 +1388,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             done_in_fam = int((local_state.get("pages_done_by_family") or {}).get(fam, 0))
             total_done_in_fam = int((local_state.get("total_pages_done_by_family") or {}).get(fam, done_in_fam))
+            fam_allow_tier3 = allow_tier3
             print(
                 f"\n=== Family: {fam.upper()} ({tier}) | Weekly share: {fam_pct}% x {args.weeks} wk(s) "
                 f"(ceiling: {budget}/wk, {total_budget} total; accepted: {done_in_fam} this week, {total_done_in_fam} total) ===",
@@ -1205,21 +1422,20 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             break
 
-                claim: dict[str, Any] = {}
-                for _attempt in range(6):
-                    claim = client.post_json({
+                claim = post_json_with_retry(
+                    client,
+                    {
                         "action": "claim",
                         "family": fam,
                         "runner_id": local_state["runner_id"],
                         "include_legacy_rescore": include_rescore,
                         "allow_tier2": allow_tier2,
-                    })
-                    if claim.get("ok") or "busy" not in str(claim.get("error") or "").lower():
-                        break
-                    wait_s = 2.0 * (_attempt + 1) + random.uniform(0.5, 2.5)
-                    print(f"  Queue busy on claim ({claim.get('error')}); retrying in {wait_s:.1f}s...", flush=True)
-                    if not interruptible_sleep(wait_s, lambda: stop_requested):
-                        break
+                        "allow_tier3": fam_allow_tier3,
+                    },
+                    action_label="claim",
+                    stop_flag=lambda: stop_requested,
+                    max_attempts=8,
+                )
                 if not claim.get("ok"):
                     print(f"Claim rejected for {fam}: {claim.get('error')}", flush=True)
                     exit_code = 1
@@ -1246,10 +1462,11 @@ def main(argv: list[str] | None = None) -> int:
                 stratum_dir = Path(tempfile.mkdtemp(prefix=f"archiveocr-stratum-{re.sub(r'[^A-Za-z0-9_-]', '', stratum)}-"))
                 pending_upload: list[dict[str, Any]] = []
                 hit_limit: LimitHitError | None = None
+                hit_entitlement: ModelEntitlementError | None = None
                 stratum_completed = False
                 quarantine_lease = False
+                release_confirmed = False
                 consecutive_infra_errors = 0
-                safety_filter_hits = 0
 
                 def flush_uploads() -> bool:
                     nonlocal pending_upload, stratum_completed, done_in_fam, total_done_in_fam
@@ -1266,15 +1483,13 @@ def main(argv: list[str] | None = None) -> int:
                     # Persist pending batch durably BEFORE upload; remove ONLY after server receipt.
                     pending_file = pending_dir / f"{batch_id}.json"
                     atomic_write_json(pending_file, payload)
-                    resp: dict[str, Any] = {}
-                    for _attempt in range(6):
-                        resp = client.post_json(payload)
-                        if resp.get("ok") or resp.get("stale_lease") or "busy" not in str(resp.get("error") or "").lower():
-                            break
-                        wait_s = 2.0 * (_attempt + 1) + random.uniform(0.5, 2.5)
-                        print(f"  Queue busy on upload ({resp.get('error')}); retrying in {wait_s:.1f}s...", flush=True)
-                        if not interruptible_sleep(wait_s, lambda: stop_requested):
-                            break
+                    resp = post_json_with_retry(
+                        client,
+                        payload,
+                        action_label="submit_batch",
+                        stop_flag=lambda: stop_requested,
+                        max_attempts=8,
+                    )
                     if resp.get("stale_lease"):
                         pending_file.unlink(missing_ok=True)
                         raise StaleLeaseError(resp.get("error") or "Lease expired during upload")
@@ -1299,17 +1514,14 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     try:
                         pages = download_and_unpack_stratum(client, claim, stratum_dir, skip_page_keys=done_keys)
-                    except RuntimeError as exc:
-                        if "Non-JSON GET response" in str(exc):
-                            print(
-                                f"  Server returned non-JSON HTML error downloading {stratum} ({exc}); "
-                                "skipping release so lease cools down naturally.",
-                                flush=True,
-                            )
-                            quarantine_lease = True
-                            pages = []
-                        else:
-                            raise
+                    except FatalPartError as exc:
+                        print(
+                            f"  Server error downloading {stratum} ({exc}); "
+                            "skipping release so lease cools down naturally and moving to next stratum.",
+                            flush=True,
+                        )
+                        quarantine_lease = True
+                        pages = []
                     pending = [p for p in pages if p["page_key"] not in done_keys]
 
                     for p in pending:
@@ -1338,15 +1550,10 @@ def main(argv: list[str] | None = None) -> int:
                             except LimitHitError as exc:
                                 hit_limit = exc
                                 break
+                            except ModelEntitlementError as exc:
+                                hit_entitlement = exc
+                                break
                             except Exception as exc:
-                                err_low = str(exc).lower()
-                                if "content safety filters" in err_low or "copyrighted works" in err_low:
-                                    safety_filter_hits += 1
-                                    print(
-                                        f"  SAFETY FILTER on {stratum}/{p['page_id']} (skipping retry): {exc}",
-                                        flush=True,
-                                    )
-                                    break
                                 if attempt == 0:
                                     print(f"  Transient error on {stratum}/{p['page_id']} (retrying once): {exc}", flush=True)
                                     time.sleep(3.0)
@@ -1356,17 +1563,9 @@ def main(argv: list[str] | None = None) -> int:
                                     f"  INFRA ERROR on {stratum}/{p['page_id']} (NOT submitted; page remains claimable): {exc}",
                                     flush=True,
                                 )
-                        if hit_limit is not None:
+                        if hit_limit is not None or hit_entitlement is not None:
                             break
                         if res is None:
-                            if safety_filter_hits >= 2:
-                                print(
-                                    f"  Stratum {stratum} hit {safety_filter_hits} safety-filter blocks; "
-                                    "skipping release so lease cools down naturally and moving to next stratum.",
-                                    flush=True,
-                                )
-                                quarantine_lease = True
-                                break
                             if consecutive_infra_errors >= MAX_CONSECUTIVE_INFRA_ERRORS:
                                 print(
                                     f"  Stopping {fam} after {consecutive_infra_errors} consecutive CLI errors.",
@@ -1408,30 +1607,47 @@ def main(argv: list[str] | None = None) -> int:
                             flush_uploads()
 
                     flush_uploads()
-                    if safety_filter_hits > 0 and not stratum_completed:
-                        print(
-                            f"  Stratum {stratum} ended incomplete with {safety_filter_hits} safety-filter block(s); "
-                            "skipping release so lease cools down naturally.",
-                            flush=True,
-                        )
-                        quarantine_lease = True
                 except StaleLeaseError as exc:
                     print(f"  Lease expired for {stratum}: {exc}", flush=True)
                 finally:
                     shutil.rmtree(stratum_dir, ignore_errors=True)
                     if not stratum_completed and not quarantine_lease:
                         try:
-                            client.post_json({
-                                "action": "release",
-                                "task_key": task_key,
-                                "lease_token": claim["lease_token"],
-                            })
+                            rel_resp = post_json_with_retry(
+                                client,
+                                {
+                                    "action": "release",
+                                    "task_key": task_key,
+                                    "lease_token": claim["lease_token"],
+                                },
+                                action_label="release",
+                                max_attempts=3,
+                            )
+                            release_confirmed = bool(isinstance(rel_resp, dict) and rel_resp.get("ok"))
                         except Exception:
-                            pass
+                            release_confirmed = False
                     elif quarantine_lease:
                         # Rotate runner_id so server does not re-issue our own parked broken lease.
                         local_state["runner_id"] = f"r-{uuid.uuid4().hex[:12]}"
                         atomic_write_json(state_path, local_state)
+
+                if hit_entitlement is not None:
+                    if claim.get("tier") == "tier3":
+                        fam_allow_tier3 = False
+                        rel_note = (
+                            "released lease"
+                            if release_confirmed
+                            else "release not confirmed (lease will expire automatically)"
+                        )
+                        print(
+                            f"\n[{fam}] Model {model} is not available on this subscription plan "
+                            f"({hit_entitlement}); {rel_note} and continuing with remaining phases.",
+                            flush=True,
+                        )
+                        continue
+                    print(f"\n[{fam}] Model {model} unavailable on this subscription plan: {hit_entitlement}", flush=True)
+                    exit_code = 1
+                    break
 
                 if consecutive_infra_errors >= MAX_CONSECUTIVE_INFRA_ERRORS:
                     break
